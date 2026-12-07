@@ -1,8 +1,18 @@
 use bevy::DefaultPlugins;
-use bevy::prelude::{App, ButtonInput, Camera2d, Color, Commands, Component, KeyCode, Query, Res, Sprite, Startup, Time, Transform, Update, Vec2, With, Without};
+use bevy::prelude::{App, ButtonInput, Camera2d, Color, Commands, Component, IntoScheduleConfigs, KeyCode, Query, Res, Sprite, Startup, Time, Timer, TimerMode, Transform, Update, Vec2, With, Without};
 
 #[derive(Component)]
 pub struct Player;
+
+#[derive(Component)]
+struct Velocity {
+    value: Vec2,
+}
+
+#[derive(Component)]
+struct KnockbackTimer {
+    timer: Timer,
+}
 
 #[derive(Component)]
 pub struct Enemy;
@@ -41,7 +51,15 @@ fn main() {
     app
         .add_plugins(DefaultPlugins)
         .add_systems(Startup, setup)
-        .add_systems(Update, (player_movement, collision_check));
+        .add_systems(
+            Update,
+            (
+                player_movement,
+                collision_check,
+                apply_velocity,
+                update_knockback,
+            ).chain()
+        );
 
     app.run();
 }
@@ -51,48 +69,63 @@ fn setup(mut commands: Commands) {
 
     commands.spawn((
         Player,
-        Collider { size: Vec2::new(80., 80.) },
-        CollisionState { is_colliding: false },
+        Collider {
+            size: Vec2::new(80.0, 80.0),
+        },
+        CollisionState {
+            is_colliding: false,
+        },
+        Velocity {
+            value: Vec2::ZERO,
+        },
+        KnockbackTimer {
+            timer: Timer::from_seconds(0.2, TimerMode::Once),
+        },
         Sprite::from_color(
-            Color::srgb(0., 0., 10.),
-            Vec2::new(80., 80.)
+            Color::srgb(0.0, 0.0, 1.0),
+            Vec2::new(80.0, 80.0),
         ),
-        Transform::from_xyz(0., 0., 0.)
+        Transform::from_xyz(0.0, 0.0, 0.0),
     ));
 
     commands.spawn((
         Enemy,
-        Collider { size: Vec2::new(60., 60.) },
+        Collider {
+            size: Vec2::new(60.0, 60.0),
+        },
         Sprite::from_color(
-            Color::srgb(10., 0., 0.),
-            Vec2::new(60., 60.)
+            Color::srgb(1.0, 0.0, 0.0),
+            Vec2::new(60.0, 60.0),
         ),
-        Transform::from_xyz(200., 100., 0.)
+        Transform::from_xyz(200.0, 100.0, 0.0),
     ));
+
     commands.spawn((
         Enemy,
-        Collider { size: Vec2::new(60., 60.) },
+        Collider {
+            size: Vec2::new(60.0, 60.0),
+        },
         Sprite::from_color(
-            Color::srgb(10., 0., 0.),
-            Vec2::new(60., 60.)
+            Color::srgb(1.0, 0.0, 0.0),
+            Vec2::new(60.0, 60.0),
         ),
-        Transform::from_xyz(-200., -100., 0.)
+        Transform::from_xyz(-200.0, -100.0, 0.0),
     ));
 }
 
 fn player_movement(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut players: Query<
-        (&Collider, &mut Transform),
+        (&mut Transform, &Velocity),
         (With<Player>, Without<Enemy>),
-    >,
-    enemies: Query<
-        (&Collider, &Transform),
-        (With<Enemy>, Without<Player>),
     >,
     time: Res<Time>,
 ) {
-    for (collider, mut transform) in &mut players {
+    for (mut transform, velocity) in &mut players {
+        if velocity.value != Vec2::ZERO {
+            continue;
+        }
+
         let mut direction = Vec2::ZERO;
 
         if keyboard.pressed(KeyCode::ArrowUp) {
@@ -112,49 +145,38 @@ fn player_movement(
             continue;
         }
 
-        let movement = direction.normalize() * 200.0 * time.delta_secs();
+        let movement =
+            direction.normalize() * 200.0 * time.delta_secs();
 
-        // X축 이동
         transform.translation.x += movement.x;
-
-        for (enemy_collider, enemy_transform) in &enemies {
-            if check_collision(
-                &transform,
-                collider.size,
-                enemy_transform,
-                enemy_collider.size,
-            ) {
-                transform.translation.x -= movement.x;
-                break;
-            }
-        }
-
-        // Y축 이동
         transform.translation.y += movement.y;
-
-        for (enemy_collider, enemy_transform) in &enemies {
-            if check_collision(
-                &transform,
-                collider.size,
-                enemy_transform,
-                enemy_collider.size,
-            ) {
-                transform.translation.y -= movement.y;
-                break;
-            }
-        }
     }
 }
 
 fn collision_check(
     mut players: Query<
-        (&Transform, &Collider, &mut CollisionState),
-        With<Player>,
+        (
+            &Transform,
+            &Collider,
+            &mut CollisionState,
+            &mut Velocity,
+            &mut KnockbackTimer,
+        ),
+        (With<Player>, Without<Enemy>),
     >,
-    enemies: Query<(&Transform, &Collider), With<Enemy>>,
+    enemies: Query<
+        (&Transform, &Collider),
+        (With<Enemy>, Without<Player>),
+    >,
 ) {
-    for (player_transform, player_collider, mut state) in &mut players {
-        let mut currently_colliding = false;
+    for (
+        player_transform,
+        player_collider,
+        mut state,
+        mut velocity,
+        mut knockback_timer,
+    ) in &mut players {
+        let mut collided_enemy_position = None;
 
         for (enemy_transform, enemy_collider) in &enemies {
             if check_collision(
@@ -163,13 +185,29 @@ fn collision_check(
                 enemy_transform,
                 enemy_collider.size,
             ) {
-                currently_colliding = true;
+                collided_enemy_position =
+                    Some(enemy_transform.translation.truncate());
                 break;
             }
         }
 
+        let currently_colliding = collided_enemy_position.is_some();
+
         if !state.is_colliding && currently_colliding {
             println!("Collision Started!");
+
+            let enemy_position = collided_enemy_position.unwrap();
+            let player_position =
+                player_transform.translation.truncate();
+
+            let mut direction = (player_position - enemy_position).normalize_or_zero();
+
+            if direction == Vec2::ZERO {
+                direction = Vec2::X;
+            }
+
+            velocity.value = direction * 20.0;
+            knockback_timer.timer.reset();
         }
 
         if state.is_colliding && !currently_colliding {
@@ -177,5 +215,38 @@ fn collision_check(
         }
 
         state.is_colliding = currently_colliding;
+    }
+}
+
+fn apply_velocity(
+    mut players: Query<
+        (&mut Transform, &Velocity),
+        (With<Player>, Without<Enemy>),
+    >,
+    time: Res<Time>,
+) {
+    for (mut transform, velocity) in &mut players {
+        transform.translation += velocity.value.extend(0.0) * time.delta_secs();
+    }
+}
+
+fn update_knockback(
+    mut players: Query<
+        (&mut Velocity, &mut KnockbackTimer),
+        With<Player>,
+    >,
+    time: Res<Time>,
+) {
+    for (mut velocity, mut knockback_timer) in &mut players {
+        if velocity.value == Vec2::ZERO {
+            continue;
+        }
+
+        knockback_timer.timer.tick(time.delta());
+
+        if knockback_timer.timer.is_finished() {
+            velocity.value = Vec2::ZERO;
+            println!("Knockback Ended!");
+        }
     }
 }
