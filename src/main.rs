@@ -206,7 +206,7 @@ fn collision_check(
                 direction = Vec2::X;
             }
 
-            velocity.value = direction * 20.0;
+            velocity.value = direction * 250.0;
             knockback_timer.timer.reset();
         }
 
